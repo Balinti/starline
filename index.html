@@ -1,0 +1,758 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="STARLINE — Survive the glowing web. One tap to reverse. Old trails fade and reopen.">
+  <title>STARLINE</title>
+  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-4099346100621490" crossorigin="anonymous"></script>
+  <style>
+    *, *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      background: #000;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: flex-start;
+      min-height: 100vh;
+      overflow-x: hidden;
+      font-family: 'Courier New', Courier, monospace;
+    }
+    #wrap {
+      position: relative;
+      width: 100%;
+      max-width: 420px;
+    }
+    #wrap::before {
+      content: '';
+      display: block;
+      padding-top: 178.57%; /* 750/420 * 100 */
+    }
+    canvas {
+      position: absolute;
+      top: 0; left: 0;
+      width: 100%; height: 100%;
+      display: block;
+      touch-action: none;
+      cursor: pointer;
+    }
+    #ad-wrap {
+      width: 100%;
+      max-width: 420px;
+      min-height: 50px;
+      margin-top: 8px;
+      display: flex;
+      justify-content: center;
+    }
+  </style>
+</head>
+<body>
+<div id="wrap"><canvas id="c"></canvas></div>
+<div id="ad-wrap">
+  <ins class="adsbygoogle"
+       style="display:inline-block;width:320px;height:50px"
+       data-ad-client="ca-pub-4099346100621490"
+       data-ad-slot="auto"></ins>
+</div>
+<script>(adsbygoogle = window.adsbygoogle || []).push({});</script>
+<script>
+// ─── CONSTANTS ───────────────────────────────────────────────────────────────
+const W = 420, H = 750;
+const STAR_R = 8;
+const TRAIL_MIN_DIST = 5;  // px between trail samples
+const TRAIL_SKIP = 55;     // skip last N trail pts for self-collision check
+
+// ─── CANVAS ──────────────────────────────────────────────────────────────────
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+let dpr = 1;
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width  = W * dpr;
+  canvas.height = H * dpr;
+}
+resize();
+window.addEventListener('resize', resize);
+
+// ─── PERSISTENCE ─────────────────────────────────────────────────────────────
+let bestScore = parseInt(localStorage.getItem('sl_best')     || '0');
+let bestTime  = parseInt(localStorage.getItem('sl_bestTime') || '0');
+
+// ─── STATE ───────────────────────────────────────────────────────────────────
+// 'start' | 'playing' | 'dead' | 'gameover'
+let state = 'start';
+
+let star  = {}, ghost = {};
+let trail = [], ghostTrail = [];
+
+let score = 0, bonusScore = 0;
+let surviveTime = 0, startTime = 0, lastTimeScore = 0;
+
+let streakTimer = 0, streak = 0, comboMeter = 0;
+let nearMissCooldown = 0;
+
+let particles  = [];  // {x,y,vx,vy,r,hue,life,decay,gravity}
+let floatTexts = [];  // {text,x,y,color,life,vy}
+
+let shakeX = 0, shakeY = 0, shakeDur = 0;
+let squishActive = false, squishFrame = 0;
+
+let bgHue = 220;
+
+// Death animation
+let deathPhase = 0;  // 1=freeze 2=flash 3=shatter 4=vignette
+let deathTimer = 0;
+let deathX = 0, deathY = 0, deathHue = 180;
+
+let restartTimer = 0, restartReady = false;
+let milestonesFired = new Set();
+
+// Share button hit-area (y set at render time)
+let shareBtnY = 0;
+
+// Challenge param
+const urlParams    = new URLSearchParams(location.search);
+const challengeScore = parseInt(urlParams.get('challenge') || '0');
+
+// ─── HELPERS ─────────────────────────────────────────────────────────────────
+function dist2seg(px, py, ax, ay, bx, by) {
+  const dx = bx - ax, dy = by - ay;
+  if (dx === 0 && dy === 0) return Math.hypot(px - ax, py - ay);
+  const t = Math.max(0, Math.min(1, ((px-ax)*dx + (py-ay)*dy) / (dx*dx + dy*dy)));
+  return Math.hypot(px - (ax + t*dx), py - (ay + t*dy));
+}
+
+function fmt(s) {
+  const m = Math.floor(s / 60), sec = Math.floor(s % 60);
+  return m + ':' + String(sec).padStart(2, '0');
+}
+
+function getSpeed(sc) {
+  if (sc < 10) return 120;
+  if (sc < 25) return 120 + (sc-10)/15 * 60;
+  if (sc < 40) return 180 + (sc-25)/15 * 60;
+  if (sc < 60) return 240 + (sc-40)/20 * 20;
+  return Math.min(280, 260 + (sc-60)/20 * 20);
+}
+
+function getTrailLife(sc) {
+  if (sc < 10) return 8000;
+  if (sc < 25) return 8000  + (sc-10)/15 * 4000;
+  if (sc < 60) return 12000 + (sc-25)/35 * 4000;
+  return 16000;
+}
+
+function rndRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x+r, y);
+  ctx.lineTo(x+w-r, y); ctx.quadraticCurveTo(x+w, y,   x+w, y+r);
+  ctx.lineTo(x+w, y+h-r); ctx.quadraticCurveTo(x+w, y+h, x+w-r, y+h);
+  ctx.lineTo(x+r, y+h); ctx.quadraticCurveTo(x,   y+h, x,   y+h-r);
+  ctx.lineTo(x, y+r); ctx.quadraticCurveTo(x,   y,   x+r, y);
+  ctx.closePath();
+}
+
+// ─── INIT ─────────────────────────────────────────────────────────────────────
+function initGame() {
+  const angles = [Math.PI/4, 3*Math.PI/4, 5*Math.PI/4, 7*Math.PI/4];
+  const a = angles[Math.floor(Math.random()*4)] + (Math.random()-0.5)*0.35;
+  star  = { x: W/2, y: H/2, vx: Math.cos(a)*120, vy: Math.sin(a)*120 };
+  ghost = { x: W*0.25, y: H*0.25, vx: 95, vy: 105, active: false };
+
+  trail = []; ghostTrail = [];
+  particles = []; floatTexts = [];
+
+  score = 0; bonusScore = 0;
+  surviveTime = 0; startTime = performance.now(); lastTimeScore = 0;
+
+  streakTimer = 0; streak = 0; comboMeter = 0;
+  nearMissCooldown = 0;
+
+  shakeX = 0; shakeY = 0; shakeDur = 0;
+  squishActive = false; squishFrame = 0;
+
+  bgHue = 220 + (Math.random()*16 - 8);
+
+  deathPhase = 0; deathTimer = 0;
+  restartTimer = 0; restartReady = false;
+  milestonesFired = new Set();
+
+  state = 'playing';
+}
+
+// ─── PARTICLES ───────────────────────────────────────────────────────────────
+function spawnShatter(x, y, hue) {
+  for (let i = 0; i < 26; i++) {
+    const a = (i/26)*Math.PI*2 + (Math.random()-0.5)*0.5;
+    const spd = 80 + Math.random()*150;
+    particles.push({ x, y,
+      vx: Math.cos(a)*spd, vy: Math.sin(a)*spd,
+      r: 2+Math.random()*4, hue, life: 1,
+      decay: 0.018+Math.random()*0.014, gravity: true });
+  }
+}
+
+function spawnBounce(x, y, hue) {
+  for (let i = 0; i < 8; i++) {
+    const a = Math.random()*Math.PI*2;
+    particles.push({ x, y,
+      vx: Math.cos(a)*(40+Math.random()*60),
+      vy: Math.sin(a)*(40+Math.random()*60),
+      r: 1.5+Math.random()*2, hue, life: 1,
+      decay: 0.04+Math.random()*0.04, gravity: false });
+  }
+}
+
+function updateParticles(dt) {
+  for (let i = particles.length-1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx*dt; p.y += p.vy*dt;
+    if (p.gravity) p.vy += 220*dt;
+    p.vx *= 0.97; p.vy *= 0.97;
+    p.life -= p.decay;
+    if (p.life <= 0) particles.splice(i,1);
+  }
+}
+
+// ─── FLOAT TEXTS ─────────────────────────────────────────────────────────────
+function addText(text, x, y, color) {
+  floatTexts.push({ text, x, y, color, life: 1, vy: -52 });
+}
+
+function updateTexts(dt) {
+  for (let i = floatTexts.length-1; i >= 0; i--) {
+    const t = floatTexts[i];
+    t.y += t.vy*dt;
+    t.life -= dt*1.8;
+    if (t.life <= 0) floatTexts.splice(i,1);
+  }
+}
+
+// ─── COLLISION ───────────────────────────────────────────────────────────────
+function checkTrailHit(pts, skipLast) {
+  const end = pts.length - skipLast;
+  if (end < 2) return false;
+  for (let i = 0; i < end-1; i++) {
+    if (dist2seg(star.x, star.y, pts[i].x, pts[i].y, pts[i+1].x, pts[i+1].y) < STAR_R + 2)
+      return true;
+  }
+  return false;
+}
+
+function checkNearMiss() {
+  if (nearMissCooldown > 0) return false;
+  const end = trail.length - TRAIL_SKIP;
+  if (end < 2) return false;
+  for (let i = 0; i < end-1; i++) {
+    const d = dist2seg(star.x, star.y, trail[i].x, trail[i].y, trail[i+1].x, trail[i+1].y);
+    if (d < STAR_R + 10 && d >= STAR_R + 2) {
+      nearMissCooldown = 50;
+      return true;
+    }
+  }
+  return false;
+}
+
+// ─── BOUNCE ──────────────────────────────────────────────────────────────────
+function bounce(axis) {
+  const jitter = (score > 0 && score % 15 < 3) ? (Math.random()-0.5)*38 : 0;
+  if (axis === 'x') { star.vx = -star.vx; star.vy += jitter; }
+  else              { star.vy = -star.vy; star.vx += jitter; }
+}
+
+// ─── PLAYING UPDATE ──────────────────────────────────────────────────────────
+function updatePlaying(dt, ts) {
+  surviveTime = (ts - startTime) / 1000;
+
+  // Score: 2 pts/sec + near-miss bonuses
+  const tScore = Math.floor(surviveTime * 2);
+  if (tScore > lastTimeScore) {
+    lastTimeScore = tScore;
+    score = tScore + bonusScore;
+    checkMilestones();
+  }
+
+  // Streak every 5 seconds
+  streakTimer += dt;
+  if (streakTimer >= 5) {
+    streakTimer -= 5;
+    streak++;
+    comboMeter = Math.min(1, comboMeter + 0.34);
+    addText('STREAK ×' + streak, star.x, star.y - 32, '#fff');
+  }
+
+  // Normalize speed
+  const spd = getSpeed(score);
+  const cs  = Math.hypot(star.vx, star.vy);
+  if (cs > 0) { star.vx = star.vx/cs*spd; star.vy = star.vy/cs*spd; }
+
+  star.x += star.vx*dt;
+  star.y += star.vy*dt;
+
+  // Wall bounces
+  if (star.x < STAR_R)   { star.x = STAR_R;   bounce('x'); spawnBounce(star.x, star.y, 180); shakeDur = 0.06; }
+  if (star.x > W-STAR_R) { star.x = W-STAR_R; bounce('x'); spawnBounce(star.x, star.y, 180); shakeDur = 0.06; }
+  if (star.y < STAR_R)   { star.y = STAR_R;   bounce('y'); spawnBounce(star.x, star.y, 180); shakeDur = 0.06; }
+  if (star.y > H-STAR_R) { star.y = H-STAR_R; bounce('y'); spawnBounce(star.x, star.y, 180); shakeDur = 0.06; }
+
+  // Record trail (distance-sampled)
+  const lp = trail[trail.length-1];
+  if (!lp || Math.hypot(star.x-lp.x, star.y-lp.y) >= TRAIL_MIN_DIST)
+    trail.push({ x: star.x, y: star.y, t: ts });
+
+  // Prune expired trail
+  const lifeMs = getTrailLife(score);
+  while (trail.length > 0 && ts - trail[0].t > lifeMs) trail.shift();
+
+  // Ghost star activation
+  if (score >= 25 && !ghost.active) {
+    ghost.active = true;
+    ghost.x = star.x < W/2 ? W*0.75 : W*0.25;
+    ghost.y = star.y < H/2 ? H*0.75 : H*0.25;
+    ghost.vx = (Math.random()>0.5?1:-1)*100;
+    ghost.vy = (Math.random()>0.5?1:-1)*110;
+  }
+
+  if (ghost.active) {
+    const gSpd = score < 40 ? 115 : score < 60 ? 165 : 205;
+    const gc   = Math.hypot(ghost.vx, ghost.vy);
+    if (gc > 0) { ghost.vx = ghost.vx/gc*gSpd; ghost.vy = ghost.vy/gc*gSpd; }
+
+    // At 40+ ghost steers to cut off player
+    if (score >= 40) {
+      const toX = star.x - ghost.x, toY = star.y - ghost.y;
+      const d = Math.hypot(toX, toY);
+      if (d > 0 && d < 250) { ghost.vx -= (toX/d)*18*dt; ghost.vy -= (toY/d)*18*dt; }
+    }
+
+    ghost.x += ghost.vx*dt; ghost.y += ghost.vy*dt;
+    if (ghost.x < STAR_R)   { ghost.x = STAR_R;   ghost.vx = Math.abs(ghost.vx); }
+    if (ghost.x > W-STAR_R) { ghost.x = W-STAR_R; ghost.vx = -Math.abs(ghost.vx); }
+    if (ghost.y < STAR_R)   { ghost.y = STAR_R;   ghost.vy = Math.abs(ghost.vy); }
+    if (ghost.y > H-STAR_R) { ghost.y = H-STAR_R; ghost.vy = -Math.abs(ghost.vy); }
+
+    const glp = ghostTrail[ghostTrail.length-1];
+    if (!glp || Math.hypot(ghost.x-glp.x, ghost.y-glp.y) >= TRAIL_MIN_DIST)
+      ghostTrail.push({ x: ghost.x, y: ghost.y, t: ts });
+    while (ghostTrail.length > 0 && ts - ghostTrail[0].t > lifeMs) ghostTrail.shift();
+  }
+
+  // Background hue drift
+  const targetHue = score < 25 ? 220 : score < 40 ? 258 : 278;
+  bgHue += (targetHue - bgHue) * Math.min(1, dt * 0.9);
+
+  // Collision checks
+  if (checkTrailHit(trail, TRAIL_SKIP)) { triggerDeath(180); return; }
+  if (ghost.active && checkTrailHit(ghostTrail, 12)) { triggerDeath(300); return; }
+
+  // Near-miss bonus
+  if (checkNearMiss()) {
+    bonusScore++; score++;
+    addText('+1 CLOSE!', star.x, star.y - 22, '#ff0');
+  }
+  if (nearMissCooldown > 0) nearMissCooldown--;
+
+  // Squish
+  if (squishActive) { squishFrame++; if (squishFrame >= 8) squishActive = false; }
+}
+
+// ─── MILESTONES ──────────────────────────────────────────────────────────────
+function checkMilestones() {
+  const ms = [10, 25, 40, 60];
+  const mg = ['SPEEDING UP!', 'GHOST STAR!', 'DANGER ZONE!', 'MAX SPEED!'];
+  const mc = ['#fff', '#f0f', '#f44', '#f80'];
+  for (let i = 0; i < ms.length; i++) {
+    if (score >= ms[i] && !milestonesFired.has(ms[i])) {
+      milestonesFired.add(ms[i]);
+      addText(mg[i], W/2, H/3, mc[i]);
+    }
+  }
+}
+
+// ─── DEATH ───────────────────────────────────────────────────────────────────
+function triggerDeath(hue) {
+  if (state !== 'playing') return;
+  state = 'dead';
+  deathX = star.x; deathY = star.y; deathHue = hue;
+  deathPhase = 1; deathTimer = 0;
+  shakeDur = 0.35;
+  if (score > bestScore) { bestScore = score; localStorage.setItem('sl_best', bestScore); }
+  const t = Math.floor(surviveTime);
+  if (t > bestTime)  { bestTime  = t;     localStorage.setItem('sl_bestTime', bestTime); }
+}
+
+function updateDeath(dt) {
+  deathTimer += dt;
+  if      (deathPhase === 1 && deathTimer > 0.016) { deathPhase = 2; deathTimer = 0; }
+  else if (deathPhase === 2 && deathTimer > 0.1)   { deathPhase = 3; deathTimer = 0; spawnShatter(deathX, deathY, deathHue); }
+  else if (deathPhase === 3 && deathTimer > 0.7)   { deathPhase = 4; deathTimer = 0; }
+  else if (deathPhase === 4 && deathTimer > 0.55)  { state = 'gameover'; restartTimer = 0; }
+}
+
+// ─── SHARE ───────────────────────────────────────────────────────────────────
+function shareScore() {
+  const t    = Math.floor(surviveTime);
+  const text = `I survived ${fmt(t)} on STARLINE and scored ${score} pts. Can you beat it? \u2605`;
+  const url  = location.origin + location.pathname + '?challenge=' + score;
+  if (navigator.share) {
+    navigator.share({ title: 'STARLINE', text, url }).catch(() => {});
+  } else {
+    navigator.clipboard.writeText(text + ' ' + url)
+      .then(() => addText('COPIED!', W/2, H/2 - 40, '#0ff'))
+      .catch(() => {});
+  }
+}
+
+// ─── INPUT ───────────────────────────────────────────────────────────────────
+function canvasPos(e) {
+  const rect = canvas.getBoundingClientRect();
+  const src  = e.touches ? e.touches[0] : e;
+  return {
+    x: (src.clientX - rect.left) * (W / rect.width),
+    y: (src.clientY - rect.top)  * (H / rect.height)
+  };
+}
+
+function handleTap(pos) {
+  if (state === 'start') { initGame(); return; }
+
+  if (state === 'gameover' && restartReady) {
+    if (pos.x > W/2-80 && pos.x < W/2+80 && pos.y > shareBtnY && pos.y < shareBtnY+36) {
+      shareScore(); return;
+    }
+    initGame(); return;
+  }
+
+  if (state === 'playing') {
+    star.vx = -star.vx; star.vy = -star.vy;
+    squishActive = true; squishFrame = 0;
+  }
+}
+
+canvas.addEventListener('pointerdown', e => { e.preventDefault(); handleTap(canvasPos(e)); }, { passive: false });
+document.addEventListener('keydown', e => {
+  if (e.code === 'Space' || e.code === 'Enter') {
+    e.preventDefault();
+    handleTap({ x: W/2, y: H/2 });
+  }
+});
+
+// ─── RENDER TRAIL ────────────────────────────────────────────────────────────
+function renderTrail(pts, ts, lifeMs, baseHue, flicker) {
+  if (pts.length < 2) return;
+  ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  const n = pts.length;
+
+  for (let i = 0; i < n-1; i++) {
+    const age   = (ts - pts[i].t) / lifeMs;
+    let   alpha = Math.max(0, 1 - age);
+    if (alpha < 0.02) continue;
+
+    if (flicker) alpha *= 0.35 + 0.65 * Math.abs(Math.sin(ts*0.009 + i*0.6));
+
+    const frac = i / n;
+    const lw   = 1 + frac * 3;
+    const hue  = baseHue + age * 28;
+    const sat  = Math.max(25, 100 - age * 65);
+
+    ctx.beginPath();
+    ctx.moveTo(pts[i].x, pts[i].y);
+    ctx.lineTo(pts[i+1].x, pts[i+1].y);
+    ctx.strokeStyle = `hsla(${hue},${sat}%,72%,${alpha})`;
+    ctx.lineWidth   = lw;
+    ctx.stroke();
+  }
+}
+
+// ─── RENDER STAR ─────────────────────────────────────────────────────────────
+function renderStar(ts) {
+  ctx.save();
+  ctx.translate(star.x, star.y);
+
+  const pulse = 1 + 0.03 * Math.sin(ts * 0.006);
+  let sx = pulse, sy = pulse;
+  if (squishActive) {
+    const t = squishFrame / 8;
+    if      (t < 0.375) { sx = 1 + t/0.375*0.4;          sy = 1 - t/0.375*0.3; }
+    else if (t < 0.75)  { sx = 1.4 - (t-0.375)/0.375*0.7; sy = 0.7 + (t-0.375)/0.375*0.3; }
+    else                { sx = 0.7 + (t-0.75)/0.25*0.3;   sy = 1; }
+  }
+  ctx.scale(sx, sy);
+
+  // Outer glow halo
+  ctx.beginPath();
+  ctx.arc(0, 0, STAR_R*1.9, 0, Math.PI*2);
+  ctx.fillStyle = 'rgba(0,255,255,0.10)';
+  ctx.fill();
+
+  // Core gradient
+  const g = ctx.createRadialGradient(0,0,0, 0,0,STAR_R);
+  g.addColorStop(0,   '#fff');
+  g.addColorStop(0.45,'#0ff');
+  g.addColorStop(1,   'rgba(0,180,255,0)');
+  ctx.beginPath();
+  ctx.arc(0, 0, STAR_R, 0, Math.PI*2);
+  ctx.fillStyle = g;
+  ctx.shadowBlur = 22; ctx.shadowColor = '#0ff';
+  ctx.fill();
+  ctx.shadowBlur = 0;
+
+  // Combo arc
+  if (comboMeter > 0) {
+    const ringA = 0.35 + 0.3*Math.sin(ts*0.008);
+    ctx.beginPath();
+    ctx.arc(0, 0, STAR_R+5, -Math.PI/2, -Math.PI/2 + comboMeter*Math.PI*2);
+    ctx.strokeStyle = `rgba(255,255,0,${ringA})`;
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function renderGhost(ts) {
+  ctx.save();
+  ctx.translate(ghost.x, ghost.y);
+  const pulse = 1 + 0.03*Math.sin(ts*0.006 + Math.PI);
+  ctx.scale(pulse, pulse);
+  const g = ctx.createRadialGradient(0,0,0, 0,0,STAR_R);
+  g.addColorStop(0,   '#fff');
+  g.addColorStop(0.45,'#f0f');
+  g.addColorStop(1,   'rgba(180,0,255,0)');
+  ctx.beginPath();
+  ctx.arc(0, 0, STAR_R, 0, Math.PI*2);
+  ctx.fillStyle = g;
+  ctx.shadowBlur = 22; ctx.shadowColor = '#f0f';
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.restore();
+}
+
+// ─── RENDER PARTICLES ────────────────────────────────────────────────────────
+function renderParticles() {
+  for (const p of particles) {
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, Math.max(0.5, p.r*p.life), 0, Math.PI*2);
+    ctx.fillStyle = `hsla(${p.hue},100%,60%,${p.life})`;
+    ctx.fill();
+  }
+}
+
+// ─── RENDER FLOAT TEXTS ──────────────────────────────────────────────────────
+function renderTexts() {
+  ctx.textAlign = 'center';
+  for (const t of floatTexts) {
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, t.life);
+    ctx.fillStyle   = t.color;
+    ctx.font = 'bold 15px Courier New';
+    ctx.shadowBlur = 6; ctx.shadowColor = t.color;
+    ctx.fillText(t.text, t.x, t.y);
+    ctx.shadowBlur = 0;
+    ctx.restore();
+  }
+}
+
+// ─── RENDER HUD ──────────────────────────────────────────────────────────────
+function renderHUD() {
+  ctx.save();
+  // Score centre-top
+  ctx.textAlign = 'center';
+  ctx.fillStyle = 'rgba(255,255,255,0.92)';
+  ctx.font = 'bold 30px Courier New';
+  ctx.shadowBlur = 10; ctx.shadowColor = '#0ff';
+  ctx.fillText(score, W/2, 44);
+  ctx.shadowBlur = 0;
+
+  ctx.font = '12px Courier New';
+  ctx.fillStyle = 'rgba(255,255,255,0.42)';
+  ctx.textAlign = 'left';  ctx.fillText(fmt(surviveTime), 8, 18);
+  ctx.textAlign = 'right'; ctx.fillText('BEST ' + bestScore, W-8, 18);
+
+  if (challengeScore > 0) {
+    ctx.textAlign = 'center';
+    ctx.fillStyle = 'rgba(255,200,0,0.5)';
+    ctx.fillText('BEAT: ' + challengeScore, W/2, 64);
+  }
+  ctx.restore();
+}
+
+// ─── RENDER START ────────────────────────────────────────────────────────────
+function renderStart(ts) {
+  ctx.save();
+  ctx.textAlign = 'center';
+
+  ctx.fillStyle = '#0ff';
+  ctx.font = 'bold 54px Courier New';
+  ctx.shadowBlur = 28; ctx.shadowColor = '#0ff';
+  ctx.fillText('STARLINE', W/2, H/2 - 96);
+  ctx.shadowBlur = 0;
+
+  ctx.fillStyle = 'rgba(255,255,255,0.52)';
+  ctx.font = '13px Courier New';
+  const lines = [
+    'ONE TAP = REVERSE DIRECTION',
+    'AVOID YOUR OWN GLOWING TRAIL',
+    'OLD PATHS FADE \u2014 REOPEN AS SAFE',
+    'SURVIVE THE TIGHTENING WEB'
+  ];
+  lines.forEach((l, i) => ctx.fillText(l, W/2, H/2 - 18 + i*26));
+
+  const p = 0.45 + 0.55*Math.sin(ts*0.003);
+  ctx.fillStyle = `rgba(0,255,255,${p})`;
+  ctx.font = 'bold 18px Courier New';
+  ctx.shadowBlur = 12; ctx.shadowColor = '#0ff';
+  ctx.fillText('TAP TO BEGIN', W/2, H/2 + 138);
+  ctx.shadowBlur = 0;
+
+  if (bestScore > 0) {
+    ctx.fillStyle = 'rgba(255,200,0,0.65)';
+    ctx.font = '13px Courier New';
+    ctx.fillText('BEST: ' + bestScore + ' pts  ' + fmt(bestTime), W/2, H/2 + 172);
+  }
+  ctx.restore();
+}
+
+// ─── RENDER GAMEOVER ─────────────────────────────────────────────────────────
+function renderGameOver(ts) {
+  ctx.save();
+  ctx.fillStyle = 'rgba(0,0,0,0.74)';
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#f44';
+  ctx.font = 'bold 38px Courier New';
+  ctx.shadowBlur = 18; ctx.shadowColor = '#f00';
+  ctx.fillText('GAME OVER', W/2, H/2 - 94);
+  ctx.shadowBlur = 0;
+
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 34px Courier New';
+  ctx.fillText(score + ' pts', W/2, H/2 - 44);
+
+  ctx.fillStyle = 'rgba(255,255,255,0.46)';
+  ctx.font = '14px Courier New';
+  ctx.fillText(fmt(Math.floor(surviveTime)), W/2, H/2 - 14);
+
+  if (score >= bestScore && score > 0) {
+    ctx.fillStyle = 'gold';
+    ctx.font = 'bold 15px Courier New';
+    ctx.shadowBlur = 10; ctx.shadowColor = 'gold';
+    ctx.fillText('\u2605 NEW BEST! \u2605', W/2, H/2 + 18);
+    ctx.shadowBlur = 0;
+  } else {
+    ctx.fillStyle = 'rgba(255,200,0,0.5)';
+    ctx.font = '12px Courier New';
+    ctx.fillText('BEST: ' + bestScore + ' pts  ' + fmt(bestTime), W/2, H/2 + 18);
+  }
+
+  if (restartReady) {
+    const p = 0.45 + 0.55*Math.sin(ts*0.005);
+    ctx.fillStyle = `rgba(0,255,255,${p})`;
+    ctx.font = 'bold 17px Courier New';
+    ctx.shadowBlur = 9; ctx.shadowColor = '#0ff';
+    ctx.fillText('TAP TO PLAY AGAIN', W/2, H/2 + 65);
+    ctx.shadowBlur = 0;
+
+    // Share button
+    const by = H/2 + 90;
+    shareBtnY = by;
+    rndRect(W/2-80, by, 160, 36, 8);
+    ctx.fillStyle = 'rgba(255,255,255,0.14)';
+    ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.65)';
+    ctx.font = '13px Courier New';
+    ctx.fillText('SHARE SCORE', W/2, by + 23);
+  }
+  ctx.restore();
+}
+
+// ─── MAIN LOOP ───────────────────────────────────────────────────────────────
+let lastTs = 0;
+
+function loop(ts) {
+  requestAnimationFrame(loop);
+  const dt = Math.min((ts - lastTs) / 1000, 0.05);
+  lastTs = ts;
+
+  // Update
+  if      (state === 'playing') updatePlaying(dt, ts);
+  else if (state === 'dead')    updateDeath(dt);
+  else if (state === 'gameover') {
+    restartTimer += dt;
+    if (restartTimer > 2) restartReady = true;
+  }
+  updateParticles(dt);
+  updateTexts(dt);
+
+  if (shakeDur > 0) { shakeDur -= dt; shakeX = (Math.random()-0.5)*8; shakeY = (Math.random()-0.5)*8; }
+  else              { shakeX = 0; shakeY = 0; }
+
+  // ── Render ──
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  // Background
+  const bgL = state === 'start' ? 6 : 7;
+  ctx.fillStyle = `hsl(${bgHue},55%,${bgL}%)`;
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.save();
+  ctx.translate(shakeX, shakeY);
+
+  if (state === 'start') {
+    renderStart(ts);
+  } else {
+    // Trails (always visible even on gameover — frozen web)
+    const lifeMs = getTrailLife(score);
+    renderTrail(trail, ts, lifeMs, 180, false);
+    if (ghost.active) renderTrail(ghostTrail, ts, lifeMs, 300, true);
+
+    // Stars
+    if (state === 'playing' || deathPhase === 1) {
+      renderStar(ts);
+      if (ghost.active) renderGhost(ts);
+    } else if (deathPhase === 3) {
+      // Expanding shatter star
+      const t = Math.min(1, deathTimer / 0.7);
+      ctx.save();
+      ctx.translate(deathX, deathY);
+      ctx.globalAlpha = 1 - t;
+      ctx.beginPath();
+      ctx.arc(0, 0, STAR_R*(1 + t*2.2), 0, Math.PI*2);
+      ctx.fillStyle = `hsl(${deathHue},100%,62%)`;
+      ctx.shadowBlur = 32; ctx.shadowColor = `hsl(${deathHue},100%,60%)`;
+      ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.restore();
+    }
+
+    // Death flash
+    if (state === 'dead' && deathPhase === 2) {
+      ctx.fillStyle = `hsla(${deathHue},100%,60%,0.58)`;
+      ctx.fillRect(-10, -10, W+20, H+20);
+    }
+
+    renderParticles();
+    renderTexts();
+
+    if (state !== 'gameover') renderHUD();
+
+    // Vignette close
+    if (state === 'dead' && deathPhase === 4) {
+      const t = Math.min(1, deathTimer / 0.55);
+      const vg = ctx.createRadialGradient(W/2, H/2, W*0.04, W/2, H/2, W*(1.15 - t*0.8));
+      vg.addColorStop(0, 'rgba(0,0,0,0)');
+      vg.addColorStop(1, `rgba(0,0,0,${t*0.92})`);
+      ctx.fillStyle = vg;
+      ctx.fillRect(0, 0, W, H);
+    }
+
+    if (state === 'gameover') renderGameOver(ts);
+  }
+
+  ctx.restore();
+}
+
+requestAnimationFrame(ts => { lastTs = ts; requestAnimationFrame(loop); });
+</script>
+</body>
+</html>
